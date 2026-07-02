@@ -35,6 +35,7 @@ class AceConfig(acedefconfig.AceDefConfig):
     # '' = no plugins enabled
     # Plugin names: newera, elcano, acepl, stat, statplugin
     enabled_plugins = os.getenv('ENABLED_PLUGINS', 'all').lower()
+    plugin_load_timeout = int(os.getenv('PLUGIN_LOAD_TIMEOUT', '15'))
 
     # Firewall settings
     # firewall = True

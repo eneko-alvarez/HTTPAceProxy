@@ -590,6 +590,23 @@ def add_handler(name):
           return {j:plugininstance for j in plugininstance.handlers}
     return {}
 
+def load_plugin_with_timeout(name):
+    timeout = getattr(AceConfig, 'plugin_load_timeout', 15)
+    greenlet = gevent.spawn(add_handler, name)
+    greenlet.join(timeout=timeout)
+
+    if not greenlet.ready():
+       greenlet.kill(block=False)
+       logger.error("Can't load plugin %s: timed out after %ss" % (name.split('_')[0].capitalize(), timeout))
+       return {}
+
+    try:
+       return greenlet.get()
+    except Exception as err:
+       logger.error("Can't load plugin %s: %s" % (name.split('_')[0].capitalize(), repr(err)))
+       logger.debug(traceback.format_exc())
+       return {}
+
 # Creating dict of handlers
 pluginslist_all = glob.glob('plugins/*_plugin.py')
 logger.debug('Found plugin files: %s' % pluginslist_all)
@@ -619,7 +636,7 @@ else:
 
 AceProxy.pluginshandlers = {}
 for plugin in pluginslist:
-    handlers = add_handler(plugin)
+    handlers = load_plugin_with_timeout(plugin)
     if handlers:
         AceProxy.pluginshandlers.update(handlers)
 logger.debug('Registered plugin handlers: %s' % list(AceProxy.pluginshandlers.keys()))
