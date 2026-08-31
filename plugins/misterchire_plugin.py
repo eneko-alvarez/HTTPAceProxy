@@ -22,11 +22,25 @@ class Misterchire(object):
         self.AceProxy = AceProxy
         self.picons = self.channels = self.playlist = self.etag = None
         self.playlisttime = time.time()
-        self.headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+        self.headers = {'User-Agent': 'curl/8.5.0', 'Accept': 'text/html,*/*'}
         logging.info('[MisterChire]: Initializing plugin')
         self.Playlistparser()
         if config.updateevery:
             schedule(config.updateevery * 60, self.Playlistparser)
+
+    def _fetch_page(self, path=''):
+        errors = []
+        for base_url in config.base_urls:
+            url = '%s%s' % (base_url, path)
+            try:
+                logging.debug('[MisterChire]: Fetching %s' % url)
+                response = requests.get(url, headers=self.headers, proxies=config.proxies, timeout=30)
+                response.raise_for_status()
+                return response, url
+            except Exception as e:
+                errors.append('%s: %s' % (url, str(e)))
+                logging.warning('[MisterChire]: Fetch failed for %s: %s' % (url, str(e)))
+        raise requests.exceptions.ConnectionError('; '.join(errors))
 
     def _get_subsections(self):
         '''
@@ -35,11 +49,10 @@ class Misterchire(object):
         '''
         try:
             logging.debug('[MisterChire]: Fetching main page to discover subsections')
-            r = requests.get(config.base_url, headers=self.headers, proxies=config.proxies, timeout=30)
-            r.raise_for_status()
+            r, _ = self._fetch_page()
 
             # Regex pattern: href="/inicio/CODE/" or href="https://www.misterchire.com/inicio/CODE/"
-            pattern = r'href="[^"]*\/inicio\/([^\/\?"]+)\/"'
+            pattern = r'href=["\'][^"\']*\/inicio\/([^\/\?"\']+)\/["\']'
             matches = re.findall(pattern, r.text)
 
             # Build dict of unique subsection codes with their display names
@@ -50,13 +63,17 @@ class Misterchire(object):
                 subsections[code] = group_name
                 logging.debug('[MisterChire]: Found subsection "%s" → %s' % (code, group_name))
 
-            logging.info('[MisterChire]: Discovered %d subsections' % len(subsections))
-            return subsections
+            if subsections:
+                logging.info('[MisterChire]: Discovered %d subsections' % len(subsections))
+                return subsections
+
+            logging.warning('[MisterChire]: Main page contained no subsection links; using configured fallback')
+            return config.group_names.copy()
 
         except Exception as e:
             logging.error('[MisterChire]: Failed to fetch subsections: %s' % str(e))
-            logging.error(traceback.format_exc())
-            return {}
+            logging.warning('[MisterChire]: Falling back to %d configured subsection names' % len(config.group_names))
+            return config.group_names.copy()
 
     def _extract_channel_name(self, img_src, group_code):
         '''
@@ -108,21 +125,24 @@ class Misterchire(object):
         Updates temp structures with found channels
         '''
         try:
-            url = '%s/inicio/%s/' % (config.base_url, code)
+            r, url = self._fetch_page('/inicio/%s/' % code)
             logging.debug('[MisterChire]: Parsing subsection %s (%s)' % (code, url))
 
-            r = requests.get(url, headers=self.headers, proxies=config.proxies, timeout=30)
-            r.raise_for_status()
-
-            # Regex pattern: <a href="acestream://HASH">...<img src="URL">
-            # Using DOTALL to match across newlines
-            pattern = r'<a\s+href="(acestream://[a-f0-9]{40})"[^>]*>.*?<img[^>]*src="([^"]+)"'
+            # Match AceStream anchors independently from their image markup; the
+            # site has changed attribute order and lazy-loading more than once.
+            pattern = r'<a\b[^>]*href=["\'](acestream://[a-f0-9]{40})["\'][^>]*>(.*?)</a>'
             matches = re.findall(pattern, r.text, re.DOTALL | re.IGNORECASE)
 
             channel_count = 0
-            for acestream_url, img_src in matches:
+            for acestream_url, anchor_html in matches:
+                img_match = re.search(r'<img\b[^>]*(?:data-src|src)=["\']([^"\']+)["\']', anchor_html, re.IGNORECASE)
+                img_src = img_match.group(1) if img_match else ''
                 # Extract channel name from image
-                channel_name = self._extract_channel_name(img_src, code)
+                if img_src:
+                    channel_name = self._extract_channel_name(img_src, code)
+                else:
+                    alt_match = re.search(r'(?:alt|title)=["\']([^"\']+)["\']', anchor_html, re.IGNORECASE)
+                    channel_name = alt_match.group(1).strip() if alt_match else acestream_url[-8:]
                 full_name = '%s %s' % (group_name, channel_name)
 
                 # Deduplicate
@@ -181,6 +201,10 @@ class Misterchire(object):
             for code, group_name in subsections.items():
                 count = self._parse_subsection(code, group_name, temp_channels, temp_picons, temp_playlist, m)
                 total_channels += count
+
+            if not total_channels:
+                logging.error('[MisterChire]: No channels found; keeping the previous playlist')
+                return False
 
             # Update permanent structures
             self.playlist = temp_playlist

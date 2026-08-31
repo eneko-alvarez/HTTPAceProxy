@@ -23,7 +23,8 @@ class Elcano(object):
     def __init__(self, AceConfig, AceProxy):
         self.picons = self.channels = self.playlist = self.etag = None
         self.playlisttime = time.time()
-        self.headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+        # ipfs.io rejects browser-like User-Agents from non-browser TLS clients.
+        self.headers = {'User-Agent': 'curl/8.5.0', 'Accept': '*/*'}
         # Parse playlist on startup
         self.Playlistparser()
         # Schedule periodic updates if configured
@@ -49,15 +50,20 @@ class Elcano(object):
                try:
                    with s.get(playlist_url, headers=self.headers, proxies=config.proxies, stream=False, timeout=60) as r:
                       if r.status_code != 304:
-                         has_new_content = True
+                         r.raise_for_status()
                          if r.encoding is None: r.encoding = 'utf-8'
+                         body = r.text
+                         if not body.lstrip('\ufeff \t\r\n').startswith('#EXTM3U'):
+                            raise ValueError('response is not an M3U playlist (status=%d, content-type=%s, bytes=%d)' %
+                                             (r.status_code, r.headers.get('Content-Type', ''), len(r.content)))
+                         has_new_content = True
                          logging.info('[%s]: playlist %s downloaded' % (self.__class__.__name__, playlist_url))
 
                          # Parse M3U format from Elcano
                          # Format:
                          # #EXTINF:-1 group-title="..." tvg-logo="..." tvg-id="..." tvg-name="...", Channel Name
                          # acestream://hash
-                         lines = r.text.split('\n')
+                         lines = body.split('\n')
                          i = 0
                          while i < len(lines):
                             line = lines[i].strip()
@@ -144,13 +150,13 @@ class Elcano(object):
                       else:
                          logging.info('[%s]: Playlist %s not modified (304)' % (self.__class__.__name__, playlist_url))
 
-               except requests.exceptions.RequestException as e:
+               except (requests.exceptions.RequestException, ValueError) as e:
                    logging.error("[%s]: Can't download playlist from %s! Error: %s" % (self.__class__.__name__, playlist_url, str(e)))
                    # Continue with next URL
                    continue
 
            # After processing all URLs
-           if has_new_content:
+           if has_new_content and temp_channels:
                # Update permanent structures only if we got new content
                self.playlist = temp_playlist
                self.picons = temp_picons
@@ -158,8 +164,12 @@ class Elcano(object):
                self.etag = '"' + m.hexdigest() + '"'
                self.headers['If-Modified-Since'] = time.strftime('%a, %d %b %Y %H:%M:%S %Z', time.gmtime())
                logging.info('[%s]: Unified playlist generated with %d total channels from %d sources' % (self.__class__.__name__, len(self.channels), len(config.urls)))
-           else:
+           elif not has_new_content:
                logging.info('[%s]: All playlists returned 304 Not Modified, keeping existing %d channels' % (self.__class__.__name__, len(self.channels) if self.channels else 0))
+           else:
+               logging.error('[%s]: Valid playlists contained no supported AceStream channels; keeping existing %d channels' %
+                             (self.__class__.__name__, len(self.channels) if self.channels else 0))
+               return False
 
            self.playlisttime = time.time()
 

@@ -23,7 +23,8 @@ class Newera(object):
     def __init__(self, AceConfig, AceProxy):
         self.picons = self.channels = self.playlist = self.etag = None
         self.playlisttime = time.time()
-        self.headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+        # ipfs.io rejects browser-like User-Agents from non-browser TLS clients.
+        self.headers = {'User-Agent': 'curl/8.5.0', 'Accept': '*/*'}
         # Parse playlist on startup
         self.Playlistparser()
         # Schedule periodic updates if configured
@@ -36,8 +37,14 @@ class Newera(object):
            s.mount('file://', FileAdapter())
            with s.get(config.url, headers=self.headers, proxies=config.proxies, stream=False, timeout=60) as r:
               if r.status_code != 304:
+                 r.raise_for_status()
                  if r.encoding is None: r.encoding = 'utf-8'
+                 body = r.text
+                 if not body.lstrip('\ufeff \t\r\n').startswith('#EXTM3U'):
+                    raise ValueError('response is not an M3U playlist (status=%d, content-type=%s, bytes=%d)' %
+                                     (r.status_code, r.headers.get('Content-Type', ''), len(r.content)))
                  self.headers['If-Modified-Since'] = time.strftime('%a, %d %b %Y %H:%M:%S %Z', time.gmtime(self.playlisttime))
+                 previous_state = (self.playlist, self.picons, self.channels, self.etag)
                  self.playlist = PlaylistGenerator(m3uchanneltemplate=config.m3uchanneltemplate)
                  self.picons = {}
                  self.channels = {}
@@ -48,7 +55,7 @@ class Newera(object):
                  # Format:
                  # #EXTINF:-1 tvg-logo="..." tvg-id="..." group-title="...", Channel Name
                  # acestream://hash
-                 lines = r.text.split('\n')
+                 lines = body.split('\n')
                  i = 0
                  while i < len(lines):
                     line = lines[i].strip()
@@ -125,6 +132,10 @@ class Newera(object):
                              m.update(ensure_binary(name))
 
                     i += 1
+
+                 if not self.channels:
+                    self.playlist, self.picons, self.channels, self.etag = previous_state
+                    raise ValueError('valid M3U response contained no supported AceStream channels')
 
                  self.etag = '"' + m.hexdigest() + '"'
                  logging.info('[%s]: plugin playlist generated with %d channels' % (self.__class__.__name__, len(self.channels)))
@@ -222,4 +233,3 @@ class Newera(object):
               raise
            logging.info('[%s]: plugin sent playlist with %d channels (%d bytes) to [%s]' % (self.__class__.__name__, len(self.channels), len(exported), connection.clientip))
            return
-

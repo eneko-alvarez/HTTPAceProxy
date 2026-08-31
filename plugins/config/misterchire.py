@@ -7,8 +7,12 @@ import os
 # Proxy settings
 proxies = {}
 
-# Base URL
-base_url = 'https://www.misterchire.com'
+# Base URLs. Some networks resolve or filter the www hostname differently.
+base_url = os.getenv('MISTERCHIRE_BASE_URL', 'https://www.misterchire.com').rstrip('/')
+base_urls = [base_url]
+alternate_base_url = 'https://misterchire.com' if '://www.' in base_url else 'https://www.misterchire.com'
+if alternate_base_url not in base_urls:
+    base_urls.append(alternate_base_url)
 
 # Download playlist every N minutes to keep it fresh
 # 0 = disabled (will download once on startup)
