@@ -72,8 +72,8 @@ class Misterchire(object):
 
         except Exception as e:
             logging.error('[MisterChire]: Failed to fetch subsections: %s' % str(e))
-            logging.warning('[MisterChire]: Falling back to %d configured subsection names' % len(config.group_names))
-            return config.group_names.copy()
+            logging.warning('[MisterChire]: Both hostnames are unreachable; skipping subsection retries')
+            return {}
 
     def _extract_channel_name(self, img_src, group_code):
         '''
@@ -177,7 +177,6 @@ class Misterchire(object):
 
         except Exception as e:
             logging.error('[MisterChire]: Failed to parse subsection %s: %s' % (code, str(e)))
-            logging.error(traceback.format_exc())
             return 0
 
     def Playlistparser(self):

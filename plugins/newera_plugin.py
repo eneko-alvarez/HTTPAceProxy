@@ -6,10 +6,10 @@ http://ip:port/newera
 
 __author__ = 'jocebal'
 
-import traceback
+import traceback, re
 import gevent, requests, os, time
 import logging, zlib
-from urllib3.packages.six.moves.urllib.parse import urlparse, quote, unquote
+from urllib3.packages.six.moves.urllib.parse import urlparse, urljoin, quote, unquote
 from urllib3.packages.six import ensure_str, ensure_text, ensure_binary
 from PlaylistGenerator import PlaylistGenerator
 from requests_file import FileAdapter
@@ -22,6 +22,7 @@ class Newera(object):
 
     def __init__(self, AceConfig, AceProxy):
         self.picons = self.channels = self.playlist = self.etag = None
+        self.source_url = None
         self.playlisttime = time.time()
         # ipfs.io rejects browser-like User-Agents from non-browser TLS clients.
         self.headers = {'User-Agent': 'curl/8.5.0', 'Accept': '*/*'}
@@ -31,25 +32,79 @@ class Newera(object):
         if config.updateevery:
             schedule(config.updateevery * 60, self.Playlistparser)
 
+    def _playlist_candidates(self):
+        configured_url = config.url
+        parsed = urlparse(configured_url)
+        if parsed.path.lower().endswith(('.m3u', '.m3u8')):
+            root_url = configured_url.rsplit('/', 1)[0] + '/'
+        else:
+            root_url = configured_url.rstrip('/') + '/'
+
+        candidates = [self.source_url, configured_url, root_url]
+        for path in (
+            'data/listas/lista_iptv.m3u',
+            'lista_iptv.m3u',
+            'data/listas/lista_fuera_iptv.m3u',
+            'data/listas/lista_kodi.m3u',
+        ):
+            candidates.append(urljoin(root_url, path))
+
+        unique_candidates = []
+        for candidate in candidates:
+            if candidate and candidate not in unique_candidates:
+                unique_candidates.append(candidate)
+        return root_url, unique_candidates
+
+    def _download_playlist(self, session):
+        root_url, candidates = self._playlist_candidates()
+        root_host = urlparse(root_url).netloc
+        attempted = set()
+        errors = []
+
+        while candidates and len(attempted) < 16:
+            playlist_url = candidates.pop(0)
+            if playlist_url in attempted:
+                continue
+            attempted.add(playlist_url)
+
+            try:
+                response = session.get(playlist_url, headers=self.headers, proxies=config.proxies, stream=False, timeout=60)
+                if response.status_code == 304:
+                    return None, playlist_url
+                response.raise_for_status()
+                if response.encoding is None:
+                    response.encoding = 'utf-8'
+                body = response.text
+                if body.lstrip('\ufeff \t\r\n').startswith('#EXTM3U'):
+                    return (body, response.status_code, response.headers, len(response.content)), playlist_url
+
+                # IPNS roots are often HTML download pages. Discover any M3U
+                # links they expose, but keep discovery inside the same gateway.
+                for href in re.findall(r'href=["\']([^"\']+\.m3u8?(?:\?[^"\']*)?)["\']', body, re.IGNORECASE):
+                    discovered_url = urljoin(response.url, href)
+                    if urlparse(discovered_url).netloc == root_host and discovered_url not in attempted:
+                        candidates.append(discovered_url)
+                errors.append('%s returned non-M3U content (%d bytes)' % (playlist_url, len(response.content)))
+            except requests.exceptions.RequestException as e:
+                errors.append('%s: %s' % (playlist_url, str(e)))
+
+        raise requests.exceptions.RequestException('no valid NewEra playlist found; ' + '; '.join(errors))
+
     def Playlistparser(self):
         try:
            s = requests.Session()
            s.mount('file://', FileAdapter())
-           with s.get(config.url, headers=self.headers, proxies=config.proxies, stream=False, timeout=60) as r:
-              if r.status_code != 304:
-                 r.raise_for_status()
-                 if r.encoding is None: r.encoding = 'utf-8'
-                 body = r.text
-                 if not body.lstrip('\ufeff \t\r\n').startswith('#EXTM3U'):
-                    raise ValueError('response is not an M3U playlist (status=%d, content-type=%s, bytes=%d)' %
-                                     (r.status_code, r.headers.get('Content-Type', ''), len(r.content)))
+           downloaded, source_url = self._download_playlist(s)
+           if downloaded is not None:
+                 body, status_code, response_headers, content_length = downloaded
                  self.headers['If-Modified-Since'] = time.strftime('%a, %d %b %Y %H:%M:%S %Z', time.gmtime(self.playlisttime))
                  previous_state = (self.playlist, self.picons, self.channels, self.etag)
                  self.playlist = PlaylistGenerator(m3uchanneltemplate=config.m3uchanneltemplate)
                  self.picons = {}
                  self.channels = {}
                  m = requests.auth.hashlib.md5()
-                 logging.info('[%s]: playlist %s downloaded' % (self.__class__.__name__, config.url))
+                 logging.info('[%s]: playlist %s downloaded' % (self.__class__.__name__, source_url))
+                 self.source_url = source_url
 
                  # Parse M3U format from New Era
                  # Format:
@@ -98,8 +153,10 @@ class Newera(object):
                           itemdict['name'] = 'Unknown Channel'
                           itemdict['tvg'] = 'Unknown Channel'
 
-                       # Get the next line which should be the acestream URL
+                       # Skip optional metadata/comments between EXTINF and URL.
                        i += 1
+                       while i < len(lines) and (not lines[i].strip() or lines[i].lstrip().startswith('#')):
+                          i += 1
                        if i < len(lines):
                           url = lines[i].strip()
 
@@ -140,7 +197,7 @@ class Newera(object):
                  self.etag = '"' + m.hexdigest() + '"'
                  logging.info('[%s]: plugin playlist generated with %d channels' % (self.__class__.__name__, len(self.channels)))
 
-              self.playlisttime = time.time()
+           self.playlisttime = time.time()
 
         except requests.exceptions.RequestException as e:
            logging.error("[%s]: can't download %s playlist! Error: %s" % (self.__class__.__name__, config.url, str(e)))
