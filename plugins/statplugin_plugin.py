@@ -62,6 +62,14 @@ class Statplugin(object):
             data = self.check_channel_peers(content_id, max_wait_sec)
             Statplugin.send_json_response(data, connection)
 
+        elif action == 'stream_status':
+            content_id = query_get(connection.query, 'content_id') or ''
+            import re
+            if not re.fullmatch(r'[a-fA-F0-9]{40}', content_id):
+                Statplugin.send_json_response({'status': 'error', 'error': 'Invalid content ID'}, connection)
+                return
+            Statplugin.send_json_response(self.stream_status(content_id.lower()), connection)
+
         elif action == 'get_cache':
             # Return current cache status
             data = {'cache': self.channel_status_cache, 'total': len(self.channel_status_cache)}
@@ -75,6 +83,24 @@ class Statplugin(object):
             except Exception as e:
                 self.logger.error('[Statplugin]: Error loading HTML: %s' % repr(e))
                 connection.send_error(500, 'Internal Server Error')
+
+    def stream_status(self, content_id):
+        '''Read a playing session's last STATUS without starting another one.'''
+        import requests
+        engine_available = False
+        try:
+            address = 'http://{aceHostIP}:{aceHTTPport}/webui/api/service?method=get_version'.format(**self.AceConfig.ace)
+            response = requests.get(address, timeout=1.5)
+            engine_available = response.status_code == 200 and bool(response.json().get('result'))
+        except Exception:
+            pass
+        samples = []
+        for client in self.AceProxy.clientcounter.getAllClientsList():
+            if str(getattr(client, 'content_id', '')).lower() == content_id:
+                sample = getattr(getattr(client, 'ace', None), 'last_status', None)
+                if sample and time.time() - sample.get('observed_at', 0) < 5:
+                    samples.append(dict(sample))
+        return {'status': 'success', 'engine_available': engine_available, 'samples': samples}
 
     def get_plugins_data(self):
         '''
@@ -376,7 +402,8 @@ class Statplugin(object):
         try:
             # Check if already in cache and fresh (< 2 minutes for peer checks)
             cached = self.channel_status_cache.get(content_id)
-            if cached and cached.get('peers_checked') and (time.time() - cached.get('peers_checked_at', 0)) < 120:
+            cache_ttl = 120 if cached and cached.get('status_collected') and not cached.get('error') else 15
+            if cached and cached.get('peers_checked') and (time.time() - cached.get('peers_checked_at', 0)) < cache_ttl:
                 self.logger.debug('[Statplugin]: Using cached peer result for %s' % content_id[:8])
                 return {
                     'status': 'success',
@@ -386,7 +413,9 @@ class Statplugin(object):
                     'http_peers': cached.get('http_peers', 0),
                     'total_peers': cached.get('total_peers', 0),
                     'status_text': cached.get('status_text', 'unknown'),
-                    'checked_at': cached.get('peers_checked_at')
+                    'checked_at': cached.get('peers_checked_at'),
+                    'status_collected': cached.get('status_collected', False),
+                    'error': cached.get('error')
                 }
 
             # Perform deep check with peers
@@ -403,6 +432,7 @@ class Statplugin(object):
                 'total_peers': result.get('total_peers', 0),
                 'status_text': result.get('status_text', 'unknown'),
                 'infohash': result.get('infohash', ''),
+                'status_collected': result.get('status_collected', False),
                 'peers_checked': True,
                 'peers_checked_at': time.time(),
                 'checked_at': time.time(),
@@ -419,7 +449,8 @@ class Statplugin(object):
                 'status_text': result.get('status_text', 'unknown'),
                 'infohash': result.get('infohash', ''),
                 'checked_at': time.time(),
-                'error': result.get('error')
+                'error': result.get('error'),
+                'status_collected': result.get('status_collected', False)
             }
 
         except Exception as e:
@@ -575,14 +606,10 @@ class Statplugin(object):
                         status_text = status_data.get('status', 'unknown')
                         self.logger.debug('[Statplugin]: STATUS - peers=%d, http_peers=%d, status=%s' % (peers, http_peers, status_text))
 
-                        # If we got any peers, or stream is downloading, we have enough info
-                        if peers > 0 or http_peers > 0 or status_text in ('dl', 'prebuf', 'buf'):
-                            status_collected = True
-                            break
-
-                        # If checking/idle for too long with no peers, stop
-                        if (time.time() - start_time) > 5 and status_text in ('check', 'idle'):
-                            status_collected = True
+                        status_collected = True
+                        # Give sparse swarms the full observation window; the
+                        # first peer is not enough to decide between 1-2 and 3+.
+                        if peers + http_peers >= 3:
                             break
                 except:
                     break

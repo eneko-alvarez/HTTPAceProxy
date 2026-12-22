@@ -9,6 +9,7 @@ http://ip:port/acepl.m3u8
 __author__ = 'jocebal'
 
 import traceback
+import re
 import gevent, requests, os, time, json
 import logging, zlib
 from urllib3.packages.six.moves.urllib.parse import urlparse, quote, unquote
@@ -16,6 +17,7 @@ from urllib3.packages.six import ensure_str, ensure_text, ensure_binary
 from PlaylistGenerator import PlaylistGenerator
 from requests_file import FileAdapter
 from utils import schedule, query_get
+from source_cache import read_source, save_source
 import config.acepl as config
 
 class Acepl(object):
@@ -32,112 +34,73 @@ class Acepl(object):
         if config.updateevery:
             schedule(config.updateevery * 60, self.Playlistparser)
 
+    def _source_data(self):
+        def validate(body):
+            data = json.loads(body)
+            if not isinstance(data, list) or not any(
+                isinstance(item, dict) and item.get('infohash') and item.get('name')
+                for item in data
+            ):
+                raise ValueError('AcePL response contains no channels')
+            return data
+
+        with gevent.Timeout(10, False):
+            try:
+                with requests.get(config.url, headers=self.headers, proxies=config.proxies,
+                                  timeout=(4, 6)) as response:
+                    response.raise_for_status()
+                    return validate(response.text), response.text
+            except (requests.exceptions.RequestException, ValueError) as error:
+                logging.warning('[Acepl]: Remote refresh failed: %s', error)
+        cached = read_source('acepl.json')
+        if cached:
+            return validate(cached), None
+        raise ValueError('AcePL is unavailable and has no saved valid response')
+
     def Playlistparser(self):
         try:
-           s = requests.Session()
-           s.mount('file://', FileAdapter())
-           with s.get(config.url, headers=self.headers, proxies=config.proxies, stream=False, timeout=60) as r:
-              if r.status_code != 304:
-                 if r.encoding is None: r.encoding = 'utf-8'
-                 self.headers['If-Modified-Since'] = time.strftime('%a, %d %b %Y %H:%M:%S %Z', time.gmtime(self.playlisttime))
-                 self.playlist = PlaylistGenerator(m3uchanneltemplate=config.m3uchanneltemplate)
-                 self.picons = {}
-                 self.channels = {}
-                 m = requests.auth.hashlib.md5()
-                 logging.info('[%s]: playlist %s downloaded' % (self.__class__.__name__, config.url))
-
-                 # Parse JSON format from Acestream API
-                 # Format:
-                 # [
-                 #   {
-                 #     "infohash": "hash",
-                 #     "name": "Channel Name",
-                 #     "availability": 0.0-1.0,
-                 #     "availability_updated_at": timestamp,
-                 #     "categories": ["sport", "movies"]
-                 #   },
-                 #   ...
-                 # ]
-                 try:
-                    data = r.json()
-                    if not isinstance(data, list):
-                       logging.error('[%s]: Expected JSON array but got %s' % (self.__class__.__name__, type(data)))
-                       return False
-                 except json.JSONDecodeError as e:
-                    logging.error('[%s]: Failed to parse JSON: %s' % (self.__class__.__name__, str(e)))
-                    return False
-
-                 channels_added = 0
-                 channels_filtered = 0
-
-                 for channel in data:
-                    try:
-                       infohash = channel.get('infohash', '').strip()
-                       name = channel.get('name', '').strip()
-                       availability = float(channel.get('availability', 0.0))
-                       categories = channel.get('categories', [])
-
-                       # Skip if no infohash or name
-                       if not infohash or not name:
-                          continue
-
-                       # Filter by minimum availability
-                       if availability < config.min_availability:
-                          channels_filtered += 1
-                          continue
-
-                       # Filter by categories if configured
-                       if config.categories_filter:
-                          if not any(cat in categories for cat in config.categories_filter):
-                             channels_filtered += 1
-                             continue
-
-                       # Build acestream URL
-                       url = 'acestream://' + infohash
-
-                       # Determine group from categories
-                       if categories:
-                          group = ', '.join(categories).title()
-                       else:
-                          group = 'Other'
-
-                       # Build item dictionary
-                       itemdict = {
-                          'name': name,
-                          'tvg': name,
-                          'tvgid': '',
-                          'group': group,
-                          'logo': '',  # AcePL API doesn't provide logos
-                          'url': quote(ensure_str(name), ''),
-                          'availability': availability
-                       }
-
-                       # Store channel
-                       self.channels[name] = url
-                       self.picons[name] = ''  # No logos available
-                       self.playlist.addItem(itemdict)
-                       m.update(ensure_binary(name))
-                       channels_added += 1
-
-                    except Exception as e:
-                       logging.warning('[%s]: Error parsing channel: %s - %s' % (self.__class__.__name__, channel.get('name', 'unknown'), str(e)))
-                       continue
-
-                 self.etag = '"' + m.hexdigest() + '"'
-                 logging.info('[%s]: plugin playlist generated with %d channels (%d filtered by availability/categories)' %
-                             (self.__class__.__name__, channels_added, channels_filtered))
-
-              self.playlisttime = time.time()
-
-        except requests.exceptions.RequestException as e:
-           logging.error("[%s]: can't download %s playlist! Error: %s" % (self.__class__.__name__, config.url, str(e)))
-           return False
-        except Exception as e:
-           logging.error("[%s]: Error parsing playlist: %s" % (self.__class__.__name__, str(e)))
-           logging.error(traceback.format_exc())
-           return False
-
-        return True
+            data, fresh_body = self._source_data()
+            playlist = PlaylistGenerator(m3uchanneltemplate=config.m3uchanneltemplate)
+            channels, picons = {}, {}
+            m = requests.auth.hashlib.md5()
+            filtered = 0
+            for channel in data:
+                try:
+                    infohash = channel.get('infohash', '').strip()
+                    name = channel.get('name', '').strip()
+                    availability = float(channel.get('availability', 0.0))
+                    categories = channel.get('categories', [])
+                    if not re.match(r'^[a-fA-F0-9]{40}$', infohash) or not name:
+                        continue
+                    if availability < config.min_availability or (
+                        config.categories_filter and not any(cat in categories for cat in config.categories_filter)
+                    ):
+                        filtered += 1
+                        continue
+                    url = 'acestream://' + infohash
+                    playlist.addItem({
+                        'name': name, 'tvg': name, 'tvgid': '',
+                        'group': ', '.join(categories).title() if categories else 'Other',
+                        'logo': '', 'url': quote(ensure_str(name), ''), 'availability': availability
+                    })
+                    channels[name] = url
+                    picons[name] = ''
+                    m.update(ensure_binary(name + url))
+                except (AttributeError, TypeError, ValueError) as error:
+                    logging.warning('[Acepl]: Invalid channel: %s', error)
+            if not channels:
+                raise ValueError('No usable AcePL channels; keeping previous playlist')
+            self.playlist, self.channels, self.picons = playlist, channels, picons
+            self.etag = '"' + m.hexdigest() + '"'
+            self.playlisttime = time.time()
+            if fresh_body is not None:
+                save_source('acepl.json', fresh_body)
+            logging.info('[Acepl]: Loaded %d channels (%d filtered, source=%s)',
+                         len(channels), filtered, 'remote' if fresh_body is not None else 'saved response')
+            return True
+        except Exception as error:
+            logging.error('[Acepl]: Cannot refresh playlist: %s', error)
+            return False
 
     def handle(self, connection):
         logging.debug('[%s]: handle() called for path: %s' % (self.__class__.__name__, connection.path))

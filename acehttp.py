@@ -169,6 +169,16 @@ class HTTPHandler(BaseHTTPRequestHandler):
            logging.error('Unexpected exception: %s' % repr(e))
            logging.error(traceback.format_exc())
 
+    def getContentInfo(self):
+        # Metadata belongs to this request. A checker disconnect must never
+        # close the socket used by another viewer or overwrite its LOADRESP.
+        metadata = aceclient.AceClient(self.__dict__)
+        try:
+            metadata.GetAUTH()
+            return metadata.GetCONTENTINFO(self.__dict__)
+        finally:
+            metadata._read.kill()
+
     def handleRequest(self):
         '''
         Main request handler path: /{reqtype}/{reqtype_value}/{file_indexes}/{developer_id}/{affiliate_id}/{zone_id}/{stream_id}/{fname}.{ext}
@@ -198,31 +208,19 @@ class HTTPHandler(BaseHTTPRequestHandler):
            out = self.wfile
            gevent.spawn(wrap_errors(gevent.socket.error, self.rfile.read)).link(lambda x: self.handlerGreenlet.kill()) # Client disconection watchdog
 
-           # Step 1: Get content info (infohash) using temporary idleAce
-           # This idleAce is NOT used for streaming, only for metadata
+           # Step 1: Resolve metadata on a request-owned connection.
            try:
-              if not AceProxy.clientcounter.idleAce:
-                 logger.debug('Create temporary connection with AceStream on {ace[aceHostIP]}:{ace[aceAPIport]} for CONTENTINFO'.format(**self.__dict__))
-                 AceProxy.clientcounter.idleAce = aceclient.AceClient(self.__dict__)
-                 AceProxy.clientcounter.idleAce.GetAUTH()
-
               if self.reqtype not in ('direct_url', 'efile_url'):
-                 # Use idleAce to get content info (infohash, files, etc)
-                 self.__dict__.update(AceProxy.clientcounter.idleAce.GetCONTENTINFO(self.__dict__))
+                 self.__dict__.update(self.getContentInfo())
                  self.channelName = ensure_str(self.__dict__.get('channelName', next(iter([ x[0] for x in self.files if x[1] == int(self.file_indexes) ]), 'NoNameChannel')))
               else:
-                 # For direct URLs, generate infohash from path
                  self.channelName = ensure_str(self.__dict__.get('channelName', 'NoNameChannel'))
                  self.infohash = requests.auth.hashlib.sha1(ensure_binary(self.path)).hexdigest()
 
               logger.debug('[{clientip}]: Content info retrieved - infohash: {infohash}, channel: {channelName}'.format(**self.__dict__))
 
            except Exception as e:
-              if AceProxy.clientcounter.idleAce:
-                 try:
-                    AceProxy.clientcounter.idleAce._read.kill()
-                 except: pass
-              self.send_error(404, '%s' % repr(e), logging.ERROR)
+              self.send_error(502, '%s' % repr(e), logging.ERROR)
 
            # Step 2: Check concurrent broadcast limit BEFORE creating new broadcast
            if 0 < AceConfig.maxconcurrentchannels <= AceProxy.clientcounter.getBroadcastCount():
@@ -297,7 +295,7 @@ class HTTPHandler(BaseHTTPRequestHandler):
            except  gevent.socket.error: pass # Client disconnected
 
         except gevent.GreenletExit:
-           AceProxy.clientcounter.idleAce._read.kill()
+           pass
 
         finally:
            AceProxy.clientcounter.deleteClient(self)

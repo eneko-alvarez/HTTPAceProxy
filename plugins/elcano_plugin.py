@@ -165,7 +165,10 @@ class Elcano(object):
                self.headers['If-Modified-Since'] = time.strftime('%a, %d %b %Y %H:%M:%S %Z', time.gmtime())
                logging.info('[%s]: Unified playlist generated with %d total channels from %d sources' % (self.__class__.__name__, len(self.channels), len(config.urls)))
            elif not has_new_content:
-               logging.info('[%s]: All playlists returned 304 Not Modified, keeping existing %d channels' % (self.__class__.__name__, len(self.channels) if self.channels else 0))
+               if not self.playlist:
+                   logging.error('[Elcano]: No playlist could be downloaded and no previous channels exist')
+                   return False
+               logging.warning('[%s]: No new playlist downloaded, keeping existing %d channels' % (self.__class__.__name__, len(self.channels) if self.channels else 0))
            else:
                logging.error('[%s]: Valid playlists contained no supported AceStream channels; keeping existing %d channels' %
                              (self.__class__.__name__, len(self.channels) if self.channels else 0))

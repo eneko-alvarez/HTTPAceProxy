@@ -21,8 +21,8 @@ if urls_env:
 else:
     # Default: use both IPFS sources
     urls = [
-        'https://ipfs.io/ipns/k51qzi5uqu5di462t7j4vu4akwfhvtjhy88qbupktvoacqfqe9uforjvhyi4wr/hashes_acestream.m3u',
-        'https://ipfs.io/ipns/k51qzi5uqu5dh5qej4b9wlcr5i6vhc7rcfkekhrxqek5c9lk6gdaiik820fecs/hashes_acestream.m3u'
+        'https://k51qzi5uqu5di462t7j4vu4akwfhvtjhy88qbupktvoacqfqe9uforjvhyi4wr.ipns.ipfs.hypha.coop/hashes_acestream.m3u',
+        'https://k51qzi5uqu5dh5qej4b9wlcr5i6vhc7rcfkekhrxqek5c9lk6gdaiik820fecs.ipns.ipfs.hypha.coop/hashes_acestream.m3u'
     ]
 
 # Download playlist every N minutes to keep it fresh

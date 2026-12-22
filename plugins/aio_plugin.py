@@ -219,7 +219,7 @@ class Aio(object):
                         count += 1
                         
                 # Method 2: Fallback (Simple dict based plugins)
-                elif hasattr(plugin, 'channels'):
+                elif isinstance(getattr(plugin, 'channels', None), dict):
                     for name, url in plugin.channels.items():
                         clean_items.append(normalize_aio_item({
                             'name': name,

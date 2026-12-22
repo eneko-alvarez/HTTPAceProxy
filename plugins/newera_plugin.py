@@ -9,12 +9,34 @@ __author__ = 'jocebal'
 import traceback, re
 import gevent, requests, os, time
 import logging, zlib
+from html.parser import HTMLParser
 from urllib3.packages.six.moves.urllib.parse import urlparse, urljoin, quote, unquote
 from urllib3.packages.six import ensure_str, ensure_text, ensure_binary
 from PlaylistGenerator import PlaylistGenerator
 from requests_file import FileAdapter
 from utils import schedule, query_get
+from source_cache import read_source, save_source
 import config.newera as config
+
+
+def embedded_playlist(page):
+    class Downloads(HTMLParser):
+        playlist = None
+
+        def handle_starttag(self, tag, attrs):
+            attributes = dict(attrs)
+            if tag != 'a' or attributes.get('download') != 'lista_iptv.m3u':
+                return
+            href = attributes.get('href', '')
+            if href.startswith('data:text/plain') and ',' in href:
+                body = unquote(href.split(',', 1)[1])
+                if body.lstrip('\ufeff \t\r\n').startswith('#EXTM3U'):
+                    self.playlist = body
+
+    parser = Downloads()
+    parser.feed(page)
+    return parser.playlist
+
 
 class Newera(object):
 
@@ -56,6 +78,20 @@ class Newera(object):
         return root_url, unique_candidates
 
     def _download_playlist(self, session):
+        # Bound the entire discovery, rather than spending a minute per candidate.
+        self._using_cache = False
+        with gevent.Timeout(12, False):
+            try:
+                return self._download_remote_playlist(session)
+            except requests.exceptions.RequestException as error:
+                logging.warning('[Newera]: Remote refresh failed: %s', error)
+        cached = read_source('newera.m3u')
+        self._using_cache = True
+        if cached and cached.lstrip('\ufeff \t\r\n').startswith('#EXTM3U'):
+            return (cached, 200, {}, len(cached.encode('utf-8'))), config.url
+        raise requests.exceptions.RequestException('no valid NewEra response or saved playlist')
+
+    def _download_remote_playlist(self, session):
         root_url, candidates = self._playlist_candidates()
         root_host = urlparse(root_url).netloc
         attempted = set()
@@ -68,7 +104,7 @@ class Newera(object):
             attempted.add(playlist_url)
 
             try:
-                response = session.get(playlist_url, headers=self.headers, proxies=config.proxies, stream=False, timeout=60)
+                response = session.get(playlist_url, headers=self.headers, proxies=config.proxies, stream=False, timeout=(4, 8))
                 if response.status_code == 304:
                     return None, playlist_url
                 response.raise_for_status()
@@ -77,6 +113,11 @@ class Newera(object):
                 body = response.text
                 if body.lstrip('\ufeff \t\r\n').startswith('#EXTM3U'):
                     return (body, response.status_code, response.headers, len(response.content)), playlist_url
+                # The publisher's IPNS page also embeds the downloadable M3U.
+                # Decode that download directly; no browser or JavaScript is needed.
+                embedded = embedded_playlist(body)
+                if embedded:
+                    return (embedded, response.status_code, response.headers, len(response.content)), playlist_url
 
                 # IPNS roots are often HTML download pages. Discover any M3U
                 # links they expose, but keep discovery inside the same gateway.
@@ -103,7 +144,7 @@ class Newera(object):
                  self.picons = {}
                  self.channels = {}
                  m = requests.auth.hashlib.md5()
-                 logging.info('[%s]: playlist %s downloaded' % (self.__class__.__name__, source_url))
+                 logging.info('[%s]: playlist %s loaded (source=%s)' % (self.__class__.__name__, source_url, 'saved response' if self._using_cache else 'remote'))
                  self.source_url = source_url
 
                  # Parse M3U format from New Era
@@ -194,6 +235,8 @@ class Newera(object):
                     self.playlist, self.picons, self.channels, self.etag = previous_state
                     raise ValueError('valid M3U response contained no supported AceStream channels')
 
+                 if not self._using_cache:
+                    save_source('newera.m3u', body)
                  self.etag = '"' + m.hexdigest() + '"'
                  logging.info('[%s]: plugin playlist generated with %d channels' % (self.__class__.__name__, len(self.channels)))
 

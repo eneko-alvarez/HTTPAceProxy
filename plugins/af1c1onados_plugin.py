@@ -13,6 +13,7 @@ import traceback
 import time
 import unicodedata
 import zlib
+import gevent
 from urllib3.packages.six.moves.urllib.parse import urlparse, quote, unquote
 from urllib3.packages.six import ensure_str, ensure_binary, ensure_text
 from PlaylistGenerator import PlaylistGenerator
@@ -40,11 +41,12 @@ class Af1c1onados(object):
         self.logger = logging.getLogger('Af1c1onados')
         
         # Initial parse
-        self.Playlistparser()
-        
-        # Schedule updates
+        # Register the plugin before remote downloads, which may exceed the
+        # proxy's plugin-load timeout. schedule() starts its first run immediately.
         if config.updateevery:
             schedule(config.updateevery * 60, self.Playlistparser)
+        else:
+            gevent.spawn(self.Playlistparser)
 
     def _normalize_playlist_url(self, url):
         parsed = urlparse(url)
@@ -73,7 +75,8 @@ class Af1c1onados(object):
             if token in skip_tokens:
                 continue
             tokens.append(token)
-        return ' '.join(tokens)
+        result = ' '.join(tokens)
+        return 'movistar ellas' if result == 'movistar ellas vamos' else result
 
     def _load_catalog_index(self):
         if self.catalogindex and (time.time() - self.catalogindextime) < 3600:
@@ -124,10 +127,19 @@ class Af1c1onados(object):
         return None
 
     def _resolve_shortener_url(self, url, group_name=None):
+        # The publisher already hosts these same groups in its GitHub catalog.
+        # Prefer a confident catalog match before contacting an unavailable shortener.
+        if group_name:
+            try:
+                catalog_url = self._guess_catalog_url(group_name)
+                if catalog_url:
+                    return catalog_url
+            except Exception as error:
+                self.logger.warning('Catalog lookup failed: %s', error)
         try:
             current_url = url
             for _ in range(5):
-                response = requests.get(current_url, headers=self.headers, proxies=config.proxies, timeout=30, allow_redirects=False)
+                response = requests.get(current_url, headers=self.headers, proxies=config.proxies, timeout=(3, 5), allow_redirects=False)
                 location = response.headers.get('Location')
                 if 300 <= response.status_code < 400 and location:
                     current_url = self._normalize_playlist_url(location)
@@ -204,6 +216,8 @@ class Af1c1onados(object):
             data, normalized_url = self._fetch_playlist_data(config.url)
             station_groups = self._collect_station_groups(data, visited=set([normalized_url]))
 
+            if not any(stations for _, stations in station_groups):
+                raise ValueError('No stations in publisher catalog; keeping previous playlist')
             self.playlist = PlaylistGenerator(m3uchanneltemplate=config.m3uchanneltemplate)
             self.picons = {}
             self.channels = {}

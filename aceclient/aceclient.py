@@ -232,9 +232,15 @@ class AceClient(object):
         total_progress;immediate_progress;speed_down;http_speed_down;speed_up;peers;http_peers;downloaded;http_downloaded;uploaded
         '''
         recvbuffer = recvbuffer[1].split(';')
+        buffer_progress = recvbuffer[1] if recvbuffer[0] in ('main:buf', 'main:prebuf', 'main:seekprebuf') and len(recvbuffer) > 1 else None
         if any(x in ['main:wait', 'main:seekprebuf'] for x in recvbuffer): del recvbuffer[1] #wait;time; / main:seekprebuf;progress
         elif any(x in ['main:buf','main:prebuf'] for x in recvbuffer): del recvbuffer[1:3] #buf/prebuf;progress;time;
-        return {k:v.split(':')[1] if 'main' in v else v for k,v in zip(AceConst.STATUS, recvbuffer)}
+        result = {k:v.split(':')[1] if 'main' in v else v for k,v in zip(AceConst.STATUS, recvbuffer)}
+        # Passive observation for availability checks; never reset GetSTATUS or
+        # create/stop an engine session just to read its current measurements.
+        import time
+        self.last_status = dict(result, observed_at=time.time(), buffer_progress=buffer_progress)
+        return result
 
     def _event_(self, recvbuffer):
         '''

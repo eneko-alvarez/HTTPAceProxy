@@ -6,10 +6,12 @@ Gets channel list from Acestream API
 
 # Proxy settings
 # For example: proxies = {'http': 'http://proxy:port', 'https': 'https://proxy:port'}
+import os
+
 proxies = {}
 
 # Acestream API URL
-url = 'https://api.acestream.me/all?api_version=1.0&api_key=test_api_key'
+url = os.environ.get('ACEPL_PLAYLIST_URL', 'https://api.acestream.me/all?api_version=1.0&api_key=test_api_key')
 
 # Download playlist every N minutes to keep it fresh
 # 0 = disabled (will download once on startup)
