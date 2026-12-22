@@ -77,7 +77,14 @@ class Acepl(object):
                     ):
                         filtered += 1
                         continue
-                    url = 'acestream://' + infohash
+                    # The API publishes infohashes. Requested as a content id they never load.
+                    url = 'infohash://' + infohash.lower()
+                    base, counter = name, 2
+                    while channels.get(name, url) != url:
+                        name = '%s (%d)' % (base, counter)
+                        counter += 1
+                    if name in channels:
+                        continue
                     playlist.addItem({
                         'name': name, 'tvg': name, 'tvgid': '',
                         'group': ', '.join(categories).title() if categories else 'Other',

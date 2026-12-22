@@ -50,7 +50,16 @@ class RecoveryTests(unittest.TestCase):
         plugin = self.acepl()
         with patch('acepl_plugin.requests.get', side_effect=requests.ConnectionError('offline')):
             self.assertTrue(plugin.Playlistparser())
-        self.assertEqual(plugin.channels, {'Example': 'acestream://' + HASH})
+        self.assertEqual(plugin.channels, {'Example': 'infohash://' + HASH})
+
+    def test_acepl_keeps_every_link_that_shares_a_name(self):
+        plugin = self.acepl()
+        data = [{'name': 'Example', 'infohash': digit * 40} for digit in 'abb']
+        with patch.object(plugin, '_source_data', return_value=(data, None)):
+            self.assertTrue(plugin.Playlistparser())
+        self.assertEqual(plugin.channels, {'Example': 'infohash://' + 'a' * 40, 'Example (2)': 'infohash://' + 'b' * 40})
+        exported = plugin.playlist.exportm3u(hostport='proxy:8888', path='/acepl/channel', query='').decode()
+        self.assertIn('/acepl/channel/Example%20%282%29.ts', exported)
 
     def test_acepl_invalid_update_keeps_previous_channels(self):
         plugin = self.acepl()
@@ -62,7 +71,7 @@ class RecoveryTests(unittest.TestCase):
         response.text = '<html>upstream error</html>'
         with patch('acepl_plugin.requests.get', return_value=response):
             self.assertTrue(plugin.Playlistparser())
-        self.assertEqual(plugin.channels, {'Example': 'acestream://' + HASH})
+        self.assertEqual(plugin.channels, {'Example': 'infohash://' + HASH})
         self.assertEqual(read_source('acepl.json'), VALID_ACEPL)
 
     def test_acepl_does_not_publish_empty_or_invalid_hash_data(self):
